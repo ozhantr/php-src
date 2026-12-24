@@ -1,0 +1,12 @@
+name: PHP 8.4 unchanged MySQL baseline
+on:
+  push:
+    branches: [baseline-gh-26453]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    uses: ./.github/workflows/test-suite.yml
+    with:
+      all_variations: true
+      branch: '{"name":"Suite","ref":"cc7110ff048336c4a3de2d00f0ea33ad0af16015","version":[8,4],"jobs":{"LIBMYSQLCLIENT":true},"config":{"ubuntu_version":"22.04","default_run_test_jobs":"-j2","integrated_opcache":false,"sanitizer_runner_suffix":""}}'
