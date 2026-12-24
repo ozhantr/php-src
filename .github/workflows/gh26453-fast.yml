@@ -1,0 +1,219 @@
+name: GH-26453 slice fast path
+on:
+  push:
+    branches: [experiment-gh-26453]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 912c585bf732ddd9a872d41d90ae8463b9114841
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Build unmodified PHP 8.4
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y re2c bison autoconf
+          lscpu | grep 'Model name'
+          git restore --source=cc7110ff048336c4a3de2d00f0ea33ad0af16015 Zend/zend_compile.c
+          ./buildconf --force
+          ./configure --disable-all --disable-cgi --disable-phpdbg --disable-opcache > /tmp/configure.log
+          make -s -j"$(nproc)" cli
+          cp sapi/cli/php /tmp/before
+      - name: Preserve string keys and copy contiguous by-value slices directly
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('Zend/zend_compile.c')
+          s = p.read_text()
+          i = s.index('static zend_result zend_compile_func_cufa(')
+          j = s.index('/* cuf =', i)
+          c = s[i:j]
+          c = c.replace('\t\t\t\tzend_op *opline;\n', '')
+          c = c.replace('\t\t\t\tzend_emit_op(result, ZEND_DO_FCALL, NULL, NULL);\n', '')
+          c = c.replace('return SUCCESS;', 'goto emit_call;', 1)
+          c = c.replace('\tzend_emit_op(NULL, ZEND_CHECK_UNDEF_ARGS', '\nemit_call:\n\tzend_emit_op(NULL, ZEND_CHECK_UNDEF_ARGS')
+          assert c.count('emit_call') == 2
+          p.write_text(s[:i] + c + s[j:])
+
+          p = Path('Zend/zend_vm_def.h')
+          s = p.read_text()
+          i = s.index('ZEND_VM_HANDLER(119, ZEND_SEND_ARRAY')
+          j = s.index('ZEND_VM_HANDLER(120,', i)
+          h = s[i:j]
+          start = h.index('\t\tuint32_t arg_num;')
+          parse = h.index('\t\t\tzend_long len;')
+          endparse = h.index('\n\n\t\t\tif (len < 0)', parse)
+          common = h.index('\t\t\t\tif (name) {')
+          end = h.index('\t\t\t} ZEND_HASH_FOREACH_END();',common)
+          body = h[common:end].replace('\n\t', '\n')[1:]
+          import re
+          body = re.sub(r'^(\t+)FREE_OP1\(\);', r'\1FREE_OP2();\n\1FREE_OP1();', body, flags=re.M)
+          h = h[:start] + '''\t\tuint32_t arg_num, count, skip;
+          \t\tHashTable *ht;
+          \t\tzval *arg, *param;
+          \t\tzend_string *name;
+          \t\tbool have_named_params;
+
+          ZEND_VM_C_LABEL(send_array):
+          \t\tht = Z_ARRVAL_P(args);
+          \t\tskip = 0;
+          \t\thave_named_params = 0;
+          \t\tcount = zend_hash_num_elements(ht);
+          \t\tif (OP2_TYPE != IS_UNUSED) {
+          \t\t\t/* array_slice() reindexes integer keys but preserves string keys. */
+          \t\t\tzval *op2 = GET_OP2_ZVAL_PTR_DEREF(BP_VAR_R);
+          \t\t\tskip = MIN(opline->extended_value, count);
+          ''' + h[parse:endparse] + '''
+
+          \t\t\tcount -= skip;
+          \t\t\tif (len < 0) {
+          \t\t\t\tlen += count;
+          \t\t\t}
+          \t\t\tif (len < (zend_long) count) {
+          \t\t\t\tcount = len > 0 ? (uint32_t) len : 0;
+          \t\t\t}
+          \t\t}
+
+          \t\tzend_vm_stack_extend_call_frame(&EX(call), 0, count);
+          \t\tparam = ZEND_CALL_ARG(EX(call), 1);
+          \t\tconst zend_function *func = EX(call)->func;
+          \t\tif (OP2_TYPE != IS_UNUSED && EXPECTED(HT_IS_PACKED(ht) && HT_IS_WITHOUT_HOLES(ht))
+          \t\t\t\t&& count <= MAX_ARG_FLAG_NUM
+          \t\t\t\t&& !(func->common.arg_flags[0] | func->common.arg_flags[1] | func->common.arg_flags[2])
+          \t\t\t\t&& !(func->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE)) {
+          \t\t\t/* Contiguous slice with only by-value parameters. */
+          \t\t\targ = ht->arPacked + skip;
+          \t\t\tfor (uint32_t i = 0; i < count; i++) {
+          \t\t\t\tZVAL_COPY_DEREF(&param[i], &arg[i]);
+          \t\t\t}
+          \t\t\tZEND_CALL_NUM_ARGS(EX(call)) = count;
+          \t\t\tFREE_OP2();
+          \t\t\tFREE_OP1();
+          \t\t\tZEND_VM_NEXT_OPCODE_CHECK_EXCEPTION();
+          \t\t}
+
+          \t\targ_num = 1;
+          \t\tZEND_HASH_FOREACH_STR_KEY_VAL(ht, name, arg) {
+          \t\t\tif (OP2_TYPE != IS_UNUSED) {
+          \t\t\t\tif (skip) {
+          \t\t\t\t\tskip--;
+          \t\t\t\t\tcontinue;
+          \t\t\t\t}
+          \t\t\t\tif (!count) {
+          \t\t\t\t\tbreak;
+          \t\t\t\t}
+          \t\t\t\tcount--;
+          \t\t\t}
+          ''' + body + '''\t\t} ZEND_HASH_FOREACH_END();
+          \t}
+          \tFREE_OP2();
+          \tFREE_OP1();
+          \tZEND_VM_NEXT_OPCODE_CHECK_EXCEPTION();
+          }
+
+          '''
+          assert h.count('FREE_OP2();') == h.count('FREE_OP1();') == 6
+          p.write_text(s[:i] + h + s[j:])
+          PY
+          php Zend/zend_vm_gen.php
+          git diff --stat cc7110ff048336c4a3de2d00f0ea33ad0af16015 -- Zend
+          git diff --check cc7110ff048336c4a3de2d00f0ea33ad0af16015 -- Zend/zend_compile.c Zend/zend_vm_def.h Zend/tests
+          git diff cc7110ff048336c4a3de2d00f0ea33ad0af16015 -- Zend > gh26453.patch
+          git diff -w cc7110ff048336c4a3de2d00f0ea33ad0af16015 -- Zend/zend_compile.c Zend/zend_vm_def.h
+          touch Zend/zend_execute.c
+          make -s -j"$(nproc)" cli
+          cp sapi/cli/php /tmp/candidate
+      - name: Check issue and compare against materialized slices
+        run: |
+          sed -n '/^--FILE--$/,/^--EXPECT--$/p' Zend/tests/named_params/gh26453.phpt | sed '1d;$d' > /tmp/issue.php
+          sed '1,/^--EXPECT--$/d' Zend/tests/named_params/gh26453.phpt > /tmp/expected
+          /tmp/before -n /tmp/issue.php | tee /tmp/original
+          if cmp -s /tmp/original /tmp/expected; then exit 1; fi
+          /tmp/candidate -n /tmp/issue.php | tee /tmp/actual
+          diff -u /tmp/expected /tmp/actual
+          cat > /tmp/check.php <<'PHP'
+          <?php
+          function recordArgs($x = 'X', $y = 'Y', ...$rest) { return [$x, $y, $rest]; }
+          function byRef(&$x, &...$rest) { $x++; foreach ($rest as &$v) { $v++; } }
+          class CatchAll { function __call($method, $args) { return $args; } }
+          function capture($cb) {
+              try { return $cb(); } catch (Throwable $e) { return [$e::class, $e->getMessage()]; }
+          }
+          $hole = range(0, 15);
+          unset($hole[1], $hole[4], $hole[12]);
+          $inputs = [[], [0], [1,2,3,4], [8=>0, 1=>1, 4=>2], $hole, range(1,35),
+              ['y'=>0, 1, 2, 'x'=>3], [0, 'y'=>1, 'x'=>2], [0, 'x'=>1, 2],
+              [0, 1, 'x'=>2], [0, 'extra'=>3, 'y'=>4], [0, ['a'], new stdClass, null]];
+          $n=0;
+          foreach (['recordArgs', [new CatchAll, 'dynamic']] as $cb) {
+              foreach ($inputs as $input) {
+                  $args = $input;
+                  $alias =& $args;
+                  foreach ([null, -100, -2, -1, 0, 1, 2, 3, 10, 12, 13, PHP_INT_MAX, PHP_INT_MIN] as $len) {
+                      foreach ([0, 1, 6, 40] as $offset) {
+                          $slice = array_slice($args, $offset, $len);
+                          $expected = capture(fn() => call_user_func_array($cb, $slice));
+                          $actual = capture(fn() => match ($offset) {
+                              0 => call_user_func_array($cb, array_slice($args, 0, $len)),
+                              1 => call_user_func_array($cb, array_slice($args, 1, $len)),
+                              6 => call_user_func_array($cb, array_slice($args, 6, $len)),
+                              40 => call_user_func_array($cb, array_slice($args, 40, $len)),
+                          });
+                          if ($actual !== $expected) { var_dump($input, $offset, $len, $expected, $actual); exit(1); }
+                          $n++;
+                      }
+                  }
+                  unset($alias, $args);
+              }
+          }
+          $x = 1; $y = 2; $values = [0, &$x, &$y];
+          call_user_func_array('byRef', array_slice($values, 1, 2));
+          if ([$x, $y] !== [2, 3]) exit(2);
+          $named = [0, 'y'=>&$y, 'x'=>&$x];
+          call_user_func_array('byRef', array_slice($named, 1, null));
+          if ([$x, $y] !== [3, 4]) exit(3);
+          echo "Matched $n slice comparisons and both reference calls.\n";
+          PHP
+          /tmp/candidate -n /tmp/check.php
+      - name: Compare 16 pairs with alternating order
+        run: |
+          cat > /tmp/bench.php <<'PHP'
+          <?php
+          function first($a, $b, $c) { return $a; }
+          $args = [0, 1, 2, 3];
+          $sum = 0;
+          $start = hrtime(true);
+          for ($i = 0; $i < 2000000; ++$i) {
+              $sum += call_user_func_array('first', array_slice($args, 1, 3));
+          }
+          if ($sum !== 2000000) exit(1);
+          printf("%.2f ns/call\n", (hrtime(true) - $start) / 2000000);
+          PHP
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import statistics, subprocess
+          versions = ['before', 'candidate']
+          results = {v: [] for v in versions}
+          for run in range(16):
+              for v in versions[::1 if run % 2 == 0 else -1]:
+                  value = float(subprocess.check_output(['/tmp/'+v, '-n', '/tmp/bench.php']).split()[0])
+                  results[v].append(value)
+          for v, data in results.items():
+              print(v, data)
+              q = statistics.quantiles(data, n=4)
+              print(f'{v} median {q[1]:.2f} ns/call, IQR {q[0]:.2f} to {q[2]:.2f}')
+          print('candidate faster in', sum(a>b for a,b in zip(*results.values())), 'of 16 pairs')
+          PY
+      - uses: actions/upload-artifact@v6
+        with:
+          name: gh26453-candidate
+          path: gh26453.patch
+      - name: Run Zend tests
+        run: |
+          export TEST_PHP_EXECUTABLE="$PWD/sapi/cli/php" NO_INTERACTION=1 REPORT_EXIT_STATUS=1
+          sapi/cli/php -n run-tests.php -n -q -j"$(nproc)" Zend/tests > /tmp/zend.log 2>&1 || { tail -60 /tmp/zend.log; exit 1; }
+          tail -20 /tmp/zend.log
