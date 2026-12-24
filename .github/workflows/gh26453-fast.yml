@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  compare:
+  prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -14,18 +14,9 @@ jobs:
           ref: 912c585bf732ddd9a872d41d90ae8463b9114841
           fetch-depth: 3
           persist-credentials: false
-      - name: Build unmodified PHP 8.4
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y re2c bison autoconf
-          lscpu | grep 'Model name'
-          git restore --source=cc7110ff048336c4a3de2d00f0ea33ad0af16015 Zend/zend_compile.c
-          ./buildconf --force
-          ./configure --disable-all --disable-cgi --disable-phpdbg --disable-opcache > /tmp/configure.log
-          make -s -j"$(nproc)" cli
-          cp sapi/cli/php /tmp/before
       - name: Preserve string keys and copy contiguous by-value slices directly
         run: |
+          git restore --source=cc7110ff048336c4a3de2d00f0ea33ad0af16015 Zend/zend_compile.c
           python3 - <<'PY'
           from pathlib import Path
           p = Path('Zend/zend_compile.c')
@@ -123,8 +114,45 @@ jobs:
           php Zend/zend_vm_gen.php
           git diff --stat cc7110ff048336c4a3de2d00f0ea33ad0af16015 -- Zend
           git diff --check cc7110ff048336c4a3de2d00f0ea33ad0af16015 -- Zend/zend_compile.c Zend/zend_vm_def.h Zend/tests
-          git diff cc7110ff048336c4a3de2d00f0ea33ad0af16015 -- Zend > gh26453.patch
+          git diff --text --full-index cc7110ff048336c4a3de2d00f0ea33ad0af16015 -- Zend > gh26453.patch
+          git worktree add --detach /tmp/verify cc7110ff048336c4a3de2d00f0ea33ad0af16015
+          git -C /tmp/verify apply --check "$PWD/gh26453.patch"
+          git -C /tmp/verify apply "$PWD/gh26453.patch"
+          for file in Zend/zend_compile.c Zend/zend_vm_def.h Zend/zend_vm_execute.h Zend/tests/named_params/gh26453.phpt; do
+            cmp "$file" "/tmp/verify/$file"
+          done
           git diff -w cc7110ff048336c4a3de2d00f0ea33ad0af16015 -- Zend/zend_compile.c Zend/zend_vm_def.h
+      - uses: actions/upload-artifact@v6
+        with:
+          name: gh26453-candidate
+          path: gh26453.patch
+  compare:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: cc7110ff048336c4a3de2d00f0ea33ad0af16015
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: gh26453-candidate
+          path: /tmp/patch
+      - name: Build unmodified PHP 8.4
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y re2c bison autoconf
+          lscpu | grep 'Model name'
+          ./buildconf --force
+          ./configure --disable-all --disable-cgi --disable-phpdbg --disable-opcache > /tmp/configure.log
+          make -s -j"$(nproc)" cli
+          cp sapi/cli/php /tmp/before
+      - name: Apply the verified patch and rebuild
+        run: |
+          git apply --check /tmp/patch/gh26453.patch
+          git apply /tmp/patch/gh26453.patch
           touch Zend/zend_execute.c
           make -s -j"$(nproc)" cli
           cp sapi/cli/php /tmp/candidate
@@ -207,13 +235,97 @@ jobs:
               q = statistics.quantiles(data, n=4)
               print(f'{v} median {q[1]:.2f} ns/call, IQR {q[0]:.2f} to {q[2]:.2f}')
           print('candidate faster in', sum(a>b for a,b in zip(*results.values())), 'of 16 pairs')
+          from pathlib import Path
+          script = Path('/tmp/bench.php').read_text()
+          scenarios = {
+              'non-sliced': script.replace('array_slice($args, 1, 3)', '$args').replace('[0, 1, 2, 3]', '[1, 2, 3]'),
+              'offset 1024': script.replace('[0, 1, 2, 3]', 'array_merge(array_fill(0, 1024, 0), [1, 2, 3])').replace('array_slice($args, 1, 3)', 'array_slice($args, 1024, 3)').replace('2000000', '20000'),
+          }
+          for label, code in scenarios.items():
+              Path('/tmp/extra.php').write_text(code)
+              results = {v: [] for v in versions}
+              for run in range(10):
+                  for v in versions[::1 if run % 2 == 0 else -1]:
+                      value = float(subprocess.check_output(['/tmp/'+v, '-n', '/tmp/extra.php']).split()[0])
+                      results[v].append(value)
+              print(label, {k: round(statistics.median(d), 2) for k,d in results.items()})
           PY
-      - uses: actions/upload-artifact@v6
-        with:
-          name: gh26453-candidate
-          path: gh26453.patch
       - name: Run Zend tests
         run: |
           export TEST_PHP_EXECUTABLE="$PWD/sapi/cli/php" NO_INTERACTION=1 REPORT_EXIT_STATUS=1
           sapi/cli/php -n run-tests.php -n -q -j"$(nproc)" Zend/tests > /tmp/zend.log 2>&1 || { tail -60 /tmp/zend.log; exit 1; }
           tail -20 /tmp/zend.log
+          grep -E 'XFAIL|gh26453.phpt' /tmp/zend.log | tail -6
+  debug:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: cc7110ff048336c4a3de2d00f0ea33ad0af16015
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: gh26453-candidate
+          path: /tmp/patch
+      - name: Build PHP with assertions and OPcache
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y re2c bison autoconf
+          git apply --check /tmp/patch/gh26453.patch
+          git apply /tmp/patch/gh26453.patch
+          ./buildconf --force
+          ./configure --disable-all --disable-cgi --disable-phpdbg --enable-debug --enable-opcache > /tmp/configure.log
+          make -s -j"$(nproc)"
+      - name: Verify the regression with OPcache and run named argument tests
+        run: |
+          export TEST_PHP_EXECUTABLE="$PWD/sapi/cli/php" NO_INTERACTION=1 REPORT_EXIT_STATUS=1
+          flags=(-n -d "zend_extension=$PWD/modules/opcache.so" -d opcache.enable_cli=1 -d opcache.file_update_protection=0)
+          sapi/cli/php "${flags[@]}" -r 'exit(opcache_get_status(false)["opcache_enabled"] ? 0 : 1);'
+          sapi/cli/php -n run-tests.php "${flags[@]}" -q -j"$(nproc)" Zend/tests/named_params
+          cat > /tmp/check.php <<'PHP'
+          <?php
+          function recordArgs($x = 'X', $y = 'Y', ...$rest) { return [$x, $y, $rest]; }
+          function byRef(&$x, &...$rest) { $x++; foreach ($rest as &$v) { $v++; } }
+          class CatchAll { function __call($method, $args) { return $args; } }
+          function capture($cb) {
+              try { return $cb(); } catch (Throwable $e) { return [$e::class, $e->getMessage()]; }
+          }
+          $hole = range(0, 15);
+          unset($hole[1], $hole[4], $hole[12]);
+          $inputs = [[], [0], [1,2,3,4], [8=>0, 1=>1, 4=>2], $hole, range(1,35),
+              ['y'=>0, 1, 2, 'x'=>3], [0, 'y'=>1, 'x'=>2], [0, 'x'=>1, 2],
+              [0, 1, 'x'=>2], [0, 'extra'=>3, 'y'=>4], [0, ['a'], new stdClass, null]];
+          $n=0;
+          foreach (['recordArgs', [new CatchAll, 'dynamic']] as $cb) {
+              foreach ($inputs as $input) {
+                  $args = $input;
+                  $alias =& $args;
+                  foreach ([null, -100, -2, -1, 0, 1, 2, 3, 10, 12, 13, PHP_INT_MAX, PHP_INT_MIN] as $len) {
+                      foreach ([0, 1, 6, 40] as $offset) {
+                          $slice = array_slice($args, $offset, $len);
+                          $expected = capture(fn() => call_user_func_array($cb, $slice));
+                          $actual = capture(fn() => match ($offset) {
+                              0 => call_user_func_array($cb, array_slice($args, 0, $len)),
+                              1 => call_user_func_array($cb, array_slice($args, 1, $len)),
+                              6 => call_user_func_array($cb, array_slice($args, 6, $len)),
+                              40 => call_user_func_array($cb, array_slice($args, 40, $len)),
+                          });
+                          if ($actual !== $expected) { var_dump($input, $offset, $len, $expected, $actual); exit(1); }
+                          $n++;
+                      }
+                  }
+                  unset($alias, $args);
+              }
+          }
+          $x = 1; $y = 2; $values = [0, &$x, &$y];
+          call_user_func_array('byRef', array_slice($values, 1, 2));
+          if ([$x, $y] !== [2, 3]) exit(2);
+          $named = [0, 'y'=>&$y, 'x'=>&$x];
+          call_user_func_array('byRef', array_slice($named, 1, null));
+          if ([$x, $y] !== [3, 4]) exit(3);
+          echo "Matched $n slice comparisons and both reference calls.\n";
+          PHP
+          sapi/cli/php "${flags[@]}" /tmp/check.php
