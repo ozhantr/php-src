@@ -1,0 +1,54 @@
+name: GH-26453 comparison
+on:
+  push:
+    branches: [bench-gh-26453]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Build both CLI binaries with identical options
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y re2c bison autoconf
+          git diff --stat cc7110ff048336c4a3de2d00f0ea33ad0af16015 912c585bf732ddd9a872d41d90ae8463b9114841
+          git restore --source=cc7110ff048336c4a3de2d00f0ea33ad0af16015 Zend/zend_compile.c
+          ./buildconf --force
+          ./configure --disable-all --disable-cgi --disable-phpdbg --disable-opcache
+          make -s -j"$(nproc)" cli
+          cp sapi/cli/php /tmp/before
+          git restore --source=912c585bf732ddd9a872d41d90ae8463b9114841 Zend/zend_compile.c
+          make -s -j"$(nproc)" cli
+          cp sapi/cli/php /tmp/after
+      - name: Compare regression and positional calls
+        run: |
+          sed -n '/^--FILE--$/,/^--EXPECT--$/p' Zend/tests/named_params/gh26453.phpt | sed '1d;$d' > /tmp/issue.php
+          sed '1,/^--EXPECT--$/d' Zend/tests/named_params/gh26453.phpt > /tmp/expected
+          /tmp/before -n /tmp/issue.php | tee /tmp/original
+          ! cmp -s /tmp/original /tmp/expected
+          /tmp/after -n /tmp/issue.php | tee /tmp/actual
+          diff -u /tmp/expected /tmp/actual
+          cat > /tmp/bench.php <<'PHP'
+          <?php
+          function first($a, $b, $c) { return $a; }
+          $args = [0, 1, 2, 3];
+          $sum = 0;
+          $start = hrtime(true);
+          for ($i = 0; $i < 2000000; ++$i) {
+              $sum += call_user_func_array('first', array_slice($args, 1, 3));
+          }
+          if ($sum !== 2000000) exit(1);
+          printf("%.2f ns/call\n", (hrtime(true) - $start) / 2000000);
+          PHP
+          for i in {1..7}; do
+            for version in before after; do
+              echo -n "$version "
+              /tmp/$version -n /tmp/bench.php
+            done
+          done
