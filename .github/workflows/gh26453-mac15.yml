@@ -1,4 +1,4 @@
-name: GH26453 macOS 15
+name: GH26453 macOS 15 ARM64 Debug NTS
 on:
   push:
     branches: [mac15-gh26453]
