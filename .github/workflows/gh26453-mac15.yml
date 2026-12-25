@@ -1,0 +1,12 @@
+name: GH26453 macOS 15
+on:
+  push:
+    branches: [mac15-gh26453]
+permissions:
+  contents: read
+jobs:
+  verify:
+    uses: ./.github/workflows/test-suite.yml
+    with:
+      all_variations: false
+      branch: '{"ref":"6172f930dcf2d9f9891f65d09f9e8e5d44919694","jobs":{"MACOS":{"config":{"version":"15"},"matrix":{"include":[{"arch":"ARM64","debug":true,"zts":false}]}}}}'
